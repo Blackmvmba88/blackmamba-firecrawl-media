@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+.env
+.env.*
+.firecrawl/
+*.part
+.DS_Store

@@ -1,0 +1,188 @@
+import ipaddress
+import json
+import os
+import socket
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener, Request
+from uuid import uuid4
+
+from flask import Flask, abort, jsonify, request, send_file
+
+app = Flask(__name__, static_url_path="/static")
+app.config["MAX_CONTENT_LENGTH"] = 8192
+app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
+downloads = Path(os.getenv("MEDIA_DOWNLOAD_DIR", Path.home() / "Downloads" / "BlackMamba Media")).expanduser().resolve()
+worker = ThreadPoolExecutor(max_workers=2)
+jobs = {}
+extensions = {".mp4", ".m4v", ".webm", ".mov", ".mp3", ".m4a", ".ogg", ".oga", ".ogv", ".opus", ".wav", ".flac", ".aac"}
+media_extensions = {
+    "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov",
+    "video/ogg": ".ogv", "audio/mpeg": ".mp3", "audio/mp4": ".m4a",
+    "audio/wav": ".wav", "audio/x-wav": ".wav", "audio/webm": ".webm",
+    "audio/ogg": ".ogg", "audio/opus": ".opus", "audio/flac": ".flac",
+    "audio/aac": ".aac", "audio/x-m4a": ".m4a",
+}
+limit = 1024 ** 3
+
+
+def web_url(value):
+    parts = urlsplit(value)
+    if parts.scheme not in ("https", "http") or not parts.hostname or parts.username is not None:
+        raise ValueError("Pega un enlace público que empiece con https:// o http://.")
+    return parts
+
+
+def public_url(value):
+    parts = web_url(value)
+    addresses = socket.getaddrinfo(parts.hostname, parts.port or (443 if parts.scheme == "https" else 80))
+    if any(not ipaddress.ip_address(address[4][0]).is_global for address in addresses):
+        raise ValueError("El enlace apunta a una dirección privada.")
+    return parts
+
+
+class PublicRedirects(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+class MediaSources(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.urls = []
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag in ("audio", "video", "source"):
+            self.urls.extend(attrs[key] for key in ("src", "data-src") if attrs.get(key))
+        if tag == "meta" and attrs.get("property") in (
+            "og:video", "og:video:url", "og:video:secure_url", "og:audio", "og:audio:url", "og:audio:secure_url"
+        ) and attrs.get("content"):
+            self.urls.append(attrs["content"])
+
+
+def candidates(url):
+    result = subprocess.run(
+        ["npx", "--yes", "firecrawl-cli@1.24.4", "scrape", "--format", "rawHtml,links", "--json", "--", url],
+        capture_output=True, text=True, timeout=75,
+        env={**os.environ, "FIRECRAWL_NO_ENDPOINT_FEEDBACK": "1"},
+    )
+    if result.returncode:
+        raise RuntimeError("Firecrawl no pudo leer la página. Revisa su sesión y vuelve a pegar el enlace.")
+    data = json.loads(result.stdout)
+    metadata = data.get("metadata") or {}
+    base = metadata.get("url") or url
+    parser = MediaSources()
+    parser.feed(data.get("rawHtml") or "")
+    links = [link for link in data.get("links", []) if Path(urlsplit(link).path).suffix.lower() in extensions]
+    urls = dict.fromkeys(urljoin(base, item) for item in parser.urls + links)
+    ordered = sorted(urls, key=lambda item: Path(urlsplit(item).path).suffix.lower() != ".mp4")
+    return metadata.get("title") or urlsplit(url).hostname, ordered[:12]
+
+
+def download(url, job_id, job):
+    parts = public_url(url)
+    opener = build_opener(PublicRedirects())
+    with opener.open(Request(url, headers={"User-Agent": "BlackMambaMedia/1.0"}), timeout=25) as response:
+        mime = response.headers.get_content_type()
+        suffix = Path(urlsplit(response.url).path).suffix.lower()
+        if mime in media_extensions:
+            suffix = media_extensions[mime]
+        elif mime not in ("application/octet-stream", "binary/octet-stream") or suffix not in extensions:
+            raise ValueError("La dirección no devolvió un archivo multimedia compatible.")
+        total = int(response.headers.get("Content-Length") or 0)
+        if total > limit:
+            raise ValueError("El archivo supera 1 GB.")
+        job.update(state="downloading", total=total, received=0)
+        downloads.mkdir(parents=True, exist_ok=True)
+        temporary = downloads / (job_id + ".part")
+        target = downloads / (job_id + suffix)
+        try:
+            with temporary.open("wb") as output:
+                while chunk := response.read(128 * 1024):
+                    job["received"] += len(chunk)
+                    if job["received"] > limit:
+                        raise ValueError("El archivo supera 1 GB.")
+                    output.write(chunk)
+            if not job["received"] or (total and job["received"] != total):
+                raise ValueError("La descarga llegó incompleta.")
+            temporary.replace(target)
+        finally:
+            temporary.unlink(missing_ok=True)
+        job.update(state="done", folder=str(downloads), mime=mime if mime in media_extensions else None, path=target,
+                   name=Path(parts.path).stem + suffix if Path(parts.path).suffix else "descarga" + suffix)
+
+
+def run_job(url, job_id):
+    job = jobs[job_id]
+    try:
+        parts = public_url(url)
+        if Path(parts.path).suffix.lower() in extensions:
+            job["title"] = Path(parts.path).name
+            download(url, job_id, job)
+            return
+        job["state"] = "resolving"
+        job["title"], urls = candidates(url)
+        for candidate in urls:
+            try:
+                download(candidate, job_id, job)
+                return
+            except (OSError, ValueError):
+                continue
+        raise ValueError("Firecrawl no encontró un archivo público descargable en esta página.")
+    except ValueError as error:
+        job.update(state="error", error=str(error))
+    except subprocess.TimeoutExpired:
+        job.update(state="error", error="Firecrawl tardó demasiado. Vuelve a pegar el enlace.")
+    except RuntimeError as error:
+        job.update(state="error", error=str(error))
+    except OSError:
+        job.update(state="error", error="No se pudo conectar con el origen o guardar el archivo.")
+
+
+@app.get("/")
+def index():
+    return app.send_static_file("index.html")
+
+
+@app.post("/api/jobs")
+def start():
+    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+        abort(403)
+    data = request.get_json(silent=True)
+    url = data.get("url", "").strip() if isinstance(data, dict) and isinstance(data.get("url"), str) else ""
+    try:
+        web_url(url)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+    job_id = uuid4().hex
+    jobs[job_id] = {"state": "queued"}
+    worker.submit(run_job, url, job_id)
+    return jsonify(id=job_id), 202
+
+
+@app.get("/api/jobs/<job_id>")
+def status(job_id):
+    job = jobs.get(job_id)
+    if job is None:
+        abort(404)
+    return jsonify({key: value for key, value in job.copy().items() if key != "path"})
+
+
+@app.get("/media/<job_id>")
+def media(job_id):
+    job = jobs.get(job_id, {})
+    if job.get("state") != "done":
+        abort(404)
+    response = send_file(job["path"], mimetype=job["mime"], conditional=True,
+                         as_attachment="download" in request.args, download_name=job["name"])
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=int(os.getenv("MEDIA_PORT", "8765")))
