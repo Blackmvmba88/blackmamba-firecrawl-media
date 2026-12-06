@@ -56,6 +56,7 @@ async function start(url) {
         queued: "Preparando descarga…",
         resolving: "Buscando el archivo con Firecrawl…",
         downloading: "Descargando…",
+        extracting: "Descargando de YouTube con yt-dlp…",
       }[job.state];
       if (job.state === "downloading" && job.total) {
         progress.max = job.total;
@@ -68,6 +69,8 @@ async function start(url) {
     }
   } catch (error) {
     progress.remove();
-    status.textContent = error.message || "No se pudo iniciar la descarga.";
+    status.textContent = error instanceof TypeError
+      ? "Se perdió la conexión con BlackMamba Media. Vuelve a pegar el enlace."
+      : error.message || "No se pudo iniciar la descarga.";
   }
 }

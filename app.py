@@ -1,12 +1,14 @@
 import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
+from tempfile import TemporaryDirectory
+from urllib.parse import parse_qs, urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 from uuid import uuid4
 
@@ -117,6 +119,61 @@ def download(url, job_id, job):
                    name=Path(parts.path).stem + suffix if Path(parts.path).suffix else "descarga" + suffix)
 
 
+def youtube_video(parts):
+    host = parts.hostname
+    segments = parts.path.strip("/").split("/")
+    if host == "youtu.be" and len(segments) == 1:
+        video_id = segments[0]
+    elif host == "youtube.com" or host.endswith(".youtube.com"):
+        if segments == ["watch"]:
+            video_id = parse_qs(parts.query).get("v", [""])[0]
+        elif len(segments) == 2 and segments[0] in ("shorts", "live", "embed"):
+            video_id = segments[1]
+        else:
+            return None
+    else:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return "https://www.youtube.com/watch?v=" + video_id
+    return None
+
+
+def download_youtube(url, job_id, job):
+    job["state"] = "extracting"
+    downloads.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".youtube-", dir=downloads) as temporary:
+        command = [
+            "yt-dlp", "--ignore-config", "--no-playlist", "--no-progress",
+            "--max-filesize", "1G", "--socket-timeout", "20",
+            "--print", "after_move:%(title)j",
+            "-o", str(Path(temporary) / "media.%(ext)s"),
+        ]
+        formats = [
+            ["-f", "bv[vcodec^=avc1]+ba[ext=m4a]/b[vcodec^=avc1][ext=mp4]", "--merge-output-format", "mp4"],
+            ["-f", "ba/b", "-x", "--audio-format", "mp3"],
+        ]
+        for options in formats:
+            result = subprocess.run(command + options + ["--", url], capture_output=True, text=True, timeout=180)
+            if result.returncode:
+                for partial in Path(temporary).iterdir():
+                    partial.unlink()
+                continue
+            for suffix, mime in ((".mp4", "video/mp4"), (".mp3", "audio/mpeg")):
+                path = Path(temporary) / ("media" + suffix)
+                if not path.is_file() or not result.stdout.strip():
+                    continue
+                size = path.stat().st_size
+                if not 0 < size <= limit:
+                    raise ValueError("El archivo está vacío o supera 1 GB.")
+                title = json.loads(result.stdout.strip().splitlines()[-1])
+                target = downloads / (job_id + suffix)
+                path.replace(target)
+                job.update(state="done", title=title, folder=str(downloads), mime=mime,
+                           path=target, name=title + suffix, received=size, total=size)
+                return
+        raise ValueError("yt-dlp no pudo descargar un formato reproducible de YouTube.")
+
+
 def run_job(url, job_id):
     job = jobs[job_id]
     try:
@@ -126,20 +183,32 @@ def run_job(url, job_id):
             download(url, job_id, job)
             return
         job["state"] = "resolving"
-        job["title"], urls = candidates(url)
+        youtube = youtube_video(parts)
+        try:
+            job["title"], urls = candidates(youtube or url)
+        except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired):
+            if not youtube:
+                raise
+            urls = []
         for candidate in urls:
             try:
                 download(candidate, job_id, job)
                 return
             except (OSError, ValueError):
                 continue
+        if youtube:
+            download_youtube(youtube, job_id, job)
+            return
         raise ValueError("Firecrawl no encontró un archivo público descargable en esta página.")
     except ValueError as error:
         job.update(state="error", error=str(error))
     except subprocess.TimeoutExpired:
-        job.update(state="error", error="Firecrawl tardó demasiado. Vuelve a pegar el enlace.")
+        engine = "yt-dlp" if job["state"] == "extracting" else "Firecrawl"
+        job.update(state="error", error=f"{engine} tardó demasiado. Vuelve a pegar el enlace.")
     except RuntimeError as error:
         job.update(state="error", error=str(error))
+    except FileNotFoundError:
+        job.update(state="error", error="Falta yt-dlp o Node.js en el PATH de la aplicación.")
     except OSError:
         job.update(state="error", error="No se pudo conectar con el origen o guardar el archivo.")
 
