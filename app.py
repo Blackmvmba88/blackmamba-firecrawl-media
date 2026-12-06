@@ -6,6 +6,7 @@ import os
 import re
 import socket
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from pathlib import Path
@@ -297,10 +298,14 @@ def split_media(source, count, cut_id):
         video = next((stream for stream in info["streams"]
                       if stream["codec_type"] == "video" and not stream.get("disposition", {}).get("attached_pic")), None)
         suffix, mime = (".mp4", "video/mp4") if video else (".mp3", "audio/mpeg")
-        codecs = (["-map", "0:" + str(video["index"]), "-map", "0:a:0?", "-c:v", "libx264",
-                   "-preset", "veryfast", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+        codecs = (["-map", "0:" + str(video["index"]), "-map", "0:a:0?",
+                   "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
                    "-c:a", "aac", "-movflags", "+faststart"] if video else
                   ["-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2"])
+        software = ["-c:v", "libx264", "-preset", "veryfast"] if video else []
+        encoder = software
+        if video and sys.platform == "darwin":
+            encoder = ["-c:v", "h264_videotoolbox", "-allow_sw", "0", "-q:v", "60"]
         folder = downloads / ("Partes-" + cut_id[:12])
         parts = []
         with TemporaryDirectory(prefix=".cortes-", dir=downloads) as temporary:
@@ -311,11 +316,17 @@ def split_media(source, count, cut_id):
                 filename = f"parte-{number:02d}{suffix}"
                 start = duration * index / count
                 end = duration * number / count
-                subprocess.run(
-                    ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.6f}", "-i", str(source["path"]),
-                     "-t", f"{end - start:.6f}", *codecs, str(staging / filename)],
-                    check=True, capture_output=True, timeout=600,
-                )
+                output = staging / filename
+                command = ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.6f}", "-i",
+                           str(source["path"]), "-t", f"{end - start:.6f}", *codecs]
+                try:
+                    subprocess.run(command + encoder + [str(output)], check=True, capture_output=True, timeout=600)
+                except subprocess.CalledProcessError:
+                    if encoder == software:
+                        raise
+                    output.unlink(missing_ok=True)
+                    encoder = software
+                    subprocess.run(command + encoder + [str(output)], check=True, capture_output=True, timeout=600)
                 parts.append(dict(number=number, start=start, end=end, mime=mime, filename=filename))
                 cut["completed"] = number
             staging.rename(folder)
