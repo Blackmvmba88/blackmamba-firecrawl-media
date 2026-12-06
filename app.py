@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import ipaddress
 import json
@@ -471,6 +472,63 @@ def prepare_suno(cut_id):
         except (OSError, subprocess.SubprocessError):
             pass
     return jsonify(folder=str(batch), count=len(cut["parts"]), safari=safari)
+
+
+def send_safari_batch(files):
+    root = Path(__file__).resolve().parent
+    with TemporaryDirectory(prefix="bm-safari-") as temporary:
+        js_file = Path(temporary) / "transfer.js"
+
+        def evaluate(source):
+            js_file.write_text(source)
+            result = subprocess.run(
+                ["osascript", str(root / "safari_transfer.applescript"), str(js_file)],
+                capture_output=True, text=True, timeout=12,
+            )
+            if result.returncode or result.stdout.strip() != "ready":
+                raise RuntimeError("Safari no permitió preparar el lote. Revisa que Suno Studio esté abierto y que JavaScript en Eventos Apple esté activo.")
+
+        state = "window.__blackMambaMediaSunoBatch"
+        initialize = (root / "suno_drop.js").read_text()
+        evaluate(initialize)
+        try:
+            for path in files:
+                with path.open("rb") as clip:
+                    while chunk := clip.read(512 * 1024):
+                        args = (path.name, mimetypes.guess_type(path)[0], base64.b64encode(chunk).decode("ascii"))
+                        evaluate(f"{state}.append(" + ",".join(map(json.dumps, args)) + "); 'ready'")
+            evaluate(f"{state}.ready(); 'ready'")
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            try:
+                evaluate(f"{state}?.close(); 'ready'")
+            except (OSError, RuntimeError, subprocess.SubprocessError):
+                pass
+            raise
+
+
+@app.post("/api/cuts/<cut_id>/suno-timeline")
+def suno_timeline(cut_id):
+    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+        abort(403)
+    cut = get_cut(cut_id)
+    if not cut or cut.get("state") != "done":
+        abort(404)
+    if sys.platform != "darwin":
+        return jsonify(error="El envío a Safari requiere macOS."), 422
+    folder = cut_folder(cut_id)
+    files = [folder / part["filename"] for part in sorted(cut["parts"], key=lambda part: part["number"])]
+    try:
+        with suno_lock:
+            if sum(path.stat().st_size for path in files) > 100 * 1024 * 1024:
+                return jsonify(error="El envío por Safari admite hasta 100 MiB por lote."), 422
+            script = Path(__file__).with_name("safari_suno.applescript")
+            subprocess.run(["osascript", str(script)], check=True, capture_output=True, timeout=12)
+            send_safari_batch(files)
+    except RuntimeError as error:
+        return jsonify(error=str(error)), 422
+    except (OSError, subprocess.SubprocessError):
+        return jsonify(error="No se pudo preparar el envío a Safari."), 422
+    return jsonify(count=len(files))
 
 
 @app.get("/media/<job_id>")

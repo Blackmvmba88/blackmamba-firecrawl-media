@@ -175,7 +175,7 @@ function addCutter(card, id, player) {
             clip.append(title, preview, saveLink(preview, "Guardar parte " + part.number));
             return clip;
           }));
-          clips.append(sunoBatchButton(result.id, status));
+          clips.append(sunoBatchButton(result.id, status, true), sunoBatchButton(result.id, status, false));
           break;
         }
         status.textContent = cut.completed + " de " + cut.count + " partes procesadas";
@@ -225,19 +225,21 @@ async function showRecent() {
 
 showRecent();
 
-function sunoBatchButton(id, status) {
+function sunoBatchButton(id, status, timeline) {
   const button = document.createElement("button");
   button.type = "button";
   button.className = "suno-button";
-  button.textContent = "Preparar lote para Suno";
+  button.textContent = timeline ? "Enviar lote a Suno Studio" : "Preparar MP3 para Suno";
   button.addEventListener("click", async () => {
     button.disabled = true;
-    status.textContent = "Preparando MP3 numerados…";
+    status.textContent = timeline ? "Preparando el lote en Safari…" : "Preparando MP3 numerados…";
     try {
-      const response = await fetch("/api/cuts/" + id + "/suno", {method: "POST"});
+      const response = await fetch("/api/cuts/" + id + (timeline ? "/suno-timeline" : "/suno"), {method: "POST"});
       const batch = await response.json();
       if (!response.ok) throw new Error(batch.error);
-      status.textContent = batch.count + " MP3 listos en " + batch.folder +
+      status.textContent = timeline
+        ? batch.count + " partes listas. Elige el punto de inicio en Suno Studio."
+        : batch.count + " MP3 listos en " + batch.folder +
         (batch.safari ? ". Suno Studio está abierto en Safari." : ".");
     } catch (error) {
       status.textContent = error.message;

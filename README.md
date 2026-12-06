@@ -24,3 +24,5 @@ Firecrawl inspecciona las páginas en busca de direcciones públicas de audio o 
 Mueve la perilla hacia arriba o abajo, o usa las flechas del teclado, para elegir de 2 a 24 partes de igual duración. Pulsa **Dividir** para que FFmpeg genere los clips. Puedes reproducirlos en la tarjeta y guardar cada parte. Los cortes quedan en una subcarpeta de la carpeta de descargas.
 
 Los cortes se organizan en `Cortes` y se reutilizan al elegir de nuevo la misma cantidad para el mismo archivo. **Preparar lote para Suno** guarda MP3 numerados, abre la carpeta y busca una pestaña de Suno Studio en Safari. La preparación es local. La carga al proyecto de Suno se realiza en Studio.
+
+En macOS, **Enviar lote a Suno Studio** pasa los cortes originales en orden numérico a la pestaña de Safari. Cuando aparezca la barra de BlackMamba Media en Suno, haz un clic en el punto de inicio de la línea de tiempo. Suno recibe el lote mediante su área de importación. Revisa el resultado en el proyecto antes de volver a enviar el mismo lote. Safari requiere **Permitir JavaScript en Eventos Apple** en sus ajustes de **Desarrollador**. El envío admite hasta 100 MiB por lote.
