@@ -1,5 +1,7 @@
 import ipaddress
 import json
+import math
+import mimetypes
 import os
 import re
 import socket
@@ -20,6 +22,7 @@ app.config["TRUSTED_HOSTS"] = ["127.0.0.1", "localhost"]
 downloads = Path(os.getenv("MEDIA_DOWNLOAD_DIR", Path.home() / "Downloads" / "BlackMamba Media")).expanduser().resolve()
 worker = ThreadPoolExecutor(max_workers=2)
 jobs = {}
+cuts = {}
 extensions = {".mp4", ".m4v", ".webm", ".mov", ".mp3", ".m4a", ".ogg", ".oga", ".ogv", ".opus", ".wav", ".flac", ".aac"}
 media_extensions = {
     "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov",
@@ -236,15 +239,129 @@ def start():
 
 @app.get("/api/jobs/<job_id>")
 def status(job_id):
-    job = jobs.get(job_id)
+    job = media_job(job_id)
+    if job and job.get("state") == "done":
+        remember_media(job_id, job)
     if job is None:
         abort(404)
     return jsonify({key: value for key, value in job.copy().items() if key != "path"})
 
 
+def remember_media(job_id, job):
+    path = downloads / (job_id + ".json")
+    if not path.exists():
+        try:
+            with path.open("x") as output:
+                json.dump({"name": job["name"], "title": job.get("title")}, output)
+        except OSError:
+            pass
+
+
+def media_job(job_id):
+    if job_id in jobs:
+        return jobs[job_id]
+    if not re.fullmatch(r"[0-9a-f]{32}", job_id) or not downloads.is_dir():
+        return None
+    for path in downloads.glob(job_id + ".*"):
+        if path.suffix not in extensions or not path.is_file():
+            continue
+        try:
+            info = json.loads(path.with_suffix(".json").read_text())
+        except (ValueError, OSError):
+            info = {}
+        label = "Archivo " + job_id[:8]
+        return dict(state="done", path=path, mime=mimetypes.guess_type(path)[0],
+                    folder=str(downloads), name=info.get("name", label + path.suffix),
+                    title=info.get("title") or label)
+    return None
+
+
+@app.get("/api/recent")
+def recent():
+    paths = (path for path in downloads.glob("*") if path.suffix in extensions)
+    latest = sorted(paths, key=lambda path: path.stat().st_mtime, reverse=True)[:12]
+    return jsonify([path.stem for path in latest if media_job(path.stem)])
+
+
+def split_media(source, count, cut_id):
+    cut = cuts[cut_id]
+    try:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(source["path"])],
+            check=True, capture_output=True, text=True, timeout=20,
+        )
+        info = json.loads(probe.stdout)
+        duration = float(info["format"]["duration"])
+        if not math.isfinite(duration) or duration / count < 0.1:
+            raise ValueError("El archivo es demasiado corto para esa cantidad de partes.")
+        video = next((stream for stream in info["streams"]
+                      if stream["codec_type"] == "video" and not stream.get("disposition", {}).get("attached_pic")), None)
+        suffix, mime = (".mp4", "video/mp4") if video else (".mp3", "audio/mpeg")
+        codecs = (["-map", "0:" + str(video["index"]), "-map", "0:a:0?", "-c:v", "libx264",
+                   "-preset", "veryfast", "-pix_fmt", "yuv420p", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                   "-c:a", "aac", "-movflags", "+faststart"] if video else
+                  ["-map", "0:a:0", "-c:a", "libmp3lame", "-q:a", "2"])
+        folder = downloads / ("Partes-" + cut_id[:12])
+        parts = []
+        with TemporaryDirectory(prefix=".cortes-", dir=downloads) as temporary:
+            staging = Path(temporary) / "parts"
+            staging.mkdir()
+            for index in range(count):
+                number = index + 1
+                filename = f"parte-{number:02d}{suffix}"
+                start = duration * index / count
+                end = duration * number / count
+                subprocess.run(
+                    ["ffmpeg", "-nostdin", "-v", "error", "-ss", f"{start:.6f}", "-i", str(source["path"]),
+                     "-t", f"{end - start:.6f}", *codecs, str(staging / filename)],
+                    check=True, capture_output=True, timeout=600,
+                )
+                parts.append(dict(number=number, start=start, end=end, mime=mime, filename=filename))
+                cut["completed"] = number
+            staging.rename(folder)
+        cut.update(state="done", parts=parts, folder=str(folder))
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
+        message = str(error) if type(error) is ValueError else "FFmpeg no pudo dividir el archivo."
+        cut.update(state="error", error=message)
+
+
+@app.post("/api/jobs/<job_id>/cuts")
+def create_cut(job_id):
+    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+        abort(403)
+    job = media_job(job_id)
+    if not job or job["state"] != "done":
+        abort(404)
+    data = request.get_json(silent=True)
+    count = data.get("count") if isinstance(data, dict) else None
+    if type(count) is not int or not 2 <= count <= 24:
+        return jsonify(error="Elige entre 2 y 24 partes."), 400
+    cut_id = uuid4().hex
+    cuts[cut_id] = dict(state="working", completed=0, count=count)
+    worker.submit(split_media, job, count, cut_id)
+    return jsonify(id=cut_id), 202
+
+
+@app.get("/api/cuts/<cut_id>")
+def cut_status(cut_id):
+    if cut_id not in cuts:
+        abort(404)
+    return jsonify(cuts[cut_id].copy())
+
+
+@app.get("/cuts/<cut_id>/<int:number>")
+def cut_media(cut_id, number):
+    cut = cuts.get(cut_id, {})
+    if cut.get("state") != "done" or not 1 <= number <= len(cut["parts"]):
+        abort(404)
+    part = cut["parts"][number - 1]
+    return send_file(Path(cut["folder"]) / part["filename"], mimetype=part["mime"],
+                     conditional=True, as_attachment="download" in request.args)
+
+
 @app.get("/media/<job_id>")
 def media(job_id):
-    job = jobs.get(job_id, {})
+    job = media_job(job_id) or {}
     if job.get("state") != "done":
         abort(404)
     response = send_file(job["path"], mimetype=job["mime"], conditional=True,

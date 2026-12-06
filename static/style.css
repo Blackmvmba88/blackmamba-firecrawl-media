@@ -16,3 +16,22 @@ video, audio { display: block; width: 100%; margin: 14px 0; }
 video { max-height: 55vh; background: #08090a; border-radius: 8px; }
 a { color: #b6f296; }
 [hidden] { display: none; }
+
+.cutter { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 14px 20px; border-top: 1px solid #363c40; margin-top: 20px; padding-top: 18px; }
+.dial-group { display: grid; justify-items: center; }
+.dial { position: relative; width: 78px; height: 78px; display: grid; place-items: center; border-radius: 50%; border: 1px solid #69736e; background: radial-gradient(circle at 39% 32%, #414d46, #191f1c 72%); box-shadow: 0 3px 7px #0008; }
+.dial:focus-within { outline: 2px solid #b6f296; outline-offset: 3px; }
+.dial output { color: #f4f5f3; font-size: 25px; font-weight: 650; font-variant-numeric: tabular-nums; pointer-events: none; }
+.dial-marker { position: absolute; inset: 4px; transform: rotate(var(--angle)); pointer-events: none; }
+.dial-marker::before { content: ""; position: absolute; top: 0; left: calc(50% - 2px); width: 4px; height: 13px; border-radius: 2px; background: #b6f296; }
+.dial input { position: absolute; inset: 0; height: 100%; padding: 0; margin: 0; opacity: 0; cursor: ns-resize; touch-action: none; }
+.cut-controls p { margin: 0 0 8px; color: #adb6b3; }
+.cut-controls button { font: inherit; font-weight: 650; color: #172012; background: #b6f296; border: 0; border-radius: 8px; padding: 10px 14px; cursor: pointer; }
+.cut-controls button:disabled { opacity: .65; cursor: wait; }
+.cut-controls .cut-status { margin: 8px 0 0; }
+.clips { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 12px; }
+.clips:empty { display: none; }
+.clips > div { border: 1px solid #363c40; border-radius: 8px; padding: 12px; }
+.clips h3 { margin: 0; font-size: 15px; }
+.clips video { max-height: 180px; }
+.dial-group small { margin-top: 8px; color: #adb6b3; }

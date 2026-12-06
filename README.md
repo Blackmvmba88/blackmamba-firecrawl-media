@@ -18,3 +18,7 @@ uv run --no-project --with-requirements requirements.txt python app.py
 Abre [BlackMamba Media](http://127.0.0.1:8765) y pega un enlace. Los archivos se guardan en `~/Downloads/BlackMamba Media`. Puedes cambiar el destino mediante `MEDIA_DOWNLOAD_DIR` y el puerto mediante `MEDIA_PORT`.
 
 Firecrawl inspecciona las páginas en busca de direcciones públicas de audio o video. Si pegas la URL directa de un archivo, la app lo descarga por HTTP. El reproductor usa los formatos compatibles con tu navegador. El flujo admite archivos de hasta 1 GB. Si Firecrawl no encuentra un archivo directo de YouTube, la app usa yt-dlp automáticamente. Primero intenta un MP4 con H.264 y, si no logra descargarlo, intenta guardar el audio en MP3.
+
+## Dividir un archivo
+
+Mueve la perilla hacia arriba o abajo, o usa las flechas del teclado, para elegir de 2 a 24 partes de igual duración. Pulsa **Dividir** para que FFmpeg genere los clips. Puedes reproducirlos en la tarjeta y guardar cada parte. Los cortes quedan en una subcarpeta de la carpeta de descargas.
