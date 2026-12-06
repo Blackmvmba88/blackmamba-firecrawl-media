@@ -28,6 +28,13 @@ async function start(url) {
     });
     const {id, error} = await response.json();
     if (!response.ok) throw new Error(error);
+    const existing = jobs.querySelector(`[data-job="${id}"]`);
+    if (existing) {
+      card.remove();
+      existing.scrollIntoView({block: "nearest"});
+      return;
+    }
+    card.dataset.job = id;
 
     while (true) {
       const update = await fetch("/api/jobs/" + id);
@@ -57,6 +64,7 @@ async function start(url) {
     }
   } catch (error) {
     progress.remove();
+    delete card.dataset.job;
     status.textContent = error instanceof TypeError
       ? "Se perdió la conexión con BlackMamba Media. Vuelve a pegar el enlace."
       : error.message || "No se pudo iniciar la descarga.";
@@ -167,6 +175,7 @@ function addCutter(card, id, player) {
             clip.append(title, preview, saveLink(preview, "Guardar parte " + part.number));
             return clip;
           }));
+          clips.append(sunoBatchButton(result.id, status));
           break;
         }
         status.textContent = cut.completed + " de " + cut.count + " partes procesadas";
@@ -198,7 +207,9 @@ async function showRecent() {
       const detail = await fetch("/api/jobs/" + id);
       if (!detail.ok) continue;
       const job = await detail.json();
+      if (jobs.querySelector(`[data-job="${id}"]`)) continue;
       const card = document.createElement("article");
+      card.dataset.job = id;
       const title = document.createElement("h2");
       const status = document.createElement("p");
       title.textContent = job.title || job.name;
@@ -213,3 +224,26 @@ async function showRecent() {
 }
 
 showRecent();
+
+function sunoBatchButton(id, status) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "suno-button";
+  button.textContent = "Preparar lote para Suno";
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    status.textContent = "Preparando MP3 numerados…";
+    try {
+      const response = await fetch("/api/cuts/" + id + "/suno", {method: "POST"});
+      const batch = await response.json();
+      if (!response.ok) throw new Error(batch.error);
+      status.textContent = batch.count + " MP3 listos en " + batch.folder +
+        (batch.safari ? ". Suno Studio está abierto en Safari." : ".");
+    } catch (error) {
+      status.textContent = error.message;
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}

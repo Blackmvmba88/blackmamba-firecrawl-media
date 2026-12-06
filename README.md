@@ -22,3 +22,5 @@ Firecrawl inspecciona las páginas en busca de direcciones públicas de audio o 
 ## Dividir un archivo
 
 Mueve la perilla hacia arriba o abajo, o usa las flechas del teclado, para elegir de 2 a 24 partes de igual duración. Pulsa **Dividir** para que FFmpeg genere los clips. Puedes reproducirlos en la tarjeta y guardar cada parte. Los cortes quedan en una subcarpeta de la carpeta de descargas.
+
+Los cortes se organizan en `Cortes` y se reutilizan al elegir de nuevo la misma cantidad para el mismo archivo. **Preparar lote para Suno** guarda MP3 numerados, abre la carpeta y busca una pestaña de Suno Studio en Safari. La preparación es local. La carga al proyecto de Suno se realiza en Studio.

@@ -35,3 +35,4 @@ a { color: #b6f296; }
 .clips h3 { margin: 0; font-size: 15px; }
 .clips video { max-height: 180px; }
 .dial-group small { margin-top: 8px; color: #adb6b3; }
+.suno-button { grid-column: 1 / -1; justify-self: start; font: inherit; color: #b6f296; background: #202821; border: 1px solid #53615b; border-radius: 8px; padding: 9px 13px; cursor: pointer; }

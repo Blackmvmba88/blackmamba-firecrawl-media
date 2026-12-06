@@ -1,3 +1,4 @@
+import hashlib
 import ipaddress
 import json
 import math
@@ -8,6 +9,8 @@ import socket
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
+from threading import Lock
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -24,6 +27,9 @@ downloads = Path(os.getenv("MEDIA_DOWNLOAD_DIR", Path.home() / "Downloads" / "Bl
 worker = ThreadPoolExecutor(max_workers=2)
 jobs = {}
 cuts = {}
+job_urls = {}
+registry_lock = Lock()
+suno_lock = Lock()
 extensions = {".mp4", ".m4v", ".webm", ".mov", ".mp3", ".m4a", ".ogg", ".oga", ".ogv", ".opus", ".wav", ".flac", ".aac"}
 media_extensions = {
     "video/mp4": ".mp4", "video/webm": ".webm", "video/quicktime": ".mov",
@@ -185,6 +191,7 @@ def run_job(url, job_id):
         if Path(parts.path).suffix.lower() in extensions:
             job["title"] = Path(parts.path).name
             download(url, job_id, job)
+            remember_media(job_id, job)
             return
         job["state"] = "resolving"
         youtube = youtube_video(parts)
@@ -197,11 +204,13 @@ def run_job(url, job_id):
         for candidate in urls:
             try:
                 download(candidate, job_id, job)
+                remember_media(job_id, job)
                 return
             except (OSError, ValueError):
                 continue
         if youtube:
             download_youtube(youtube, job_id, job)
+            remember_media(job_id, job)
             return
         raise ValueError("Firecrawl no encontró un archivo público descargable en esta página.")
     except ValueError as error:
@@ -232,9 +241,19 @@ def start():
         web_url(url)
     except ValueError as error:
         return jsonify(error=str(error)), 400
-    job_id = uuid4().hex
-    jobs[job_id] = {"state": "queued"}
-    worker.submit(run_job, url, job_id)
+    source = youtube_video(web_url(url)) or url
+    with registry_lock:
+        job_id = job_urls.get(source)
+        if job_id and jobs[job_id]["state"] != "error":
+            return jsonify(id=job_id), 202
+        for path in downloads.glob("*.json"):
+            info = media_info(path)
+            if info.get("source") == source and media_job(path.stem):
+                return jsonify(id=path.stem), 202
+        job_id = uuid4().hex
+        job_urls[source] = job_id
+        jobs[job_id] = {"state": "queued", "source": source}
+        worker.submit(run_job, source, job_id)
     return jsonify(id=job_id), 202
 
 
@@ -253,9 +272,31 @@ def remember_media(job_id, job):
     if not path.exists():
         try:
             with path.open("x") as output:
-                json.dump({"name": job["name"], "title": job.get("title")}, output)
+                json.dump({key: job.get(key) for key in ("name", "title", "source")}, output)
         except OSError:
             pass
+
+
+def media_info(path):
+    try:
+        info = json.loads(path.read_text())
+        return info if isinstance(info, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+@lru_cache(maxsize=128)
+def content_hash(path, modified, size):
+    digest = hashlib.sha256()
+    with path.open("rb") as media:
+        while chunk := media.read(1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def fingerprint(path):
+    metadata = path.stat()
+    return content_hash(path, metadata.st_mtime_ns, metadata.st_size)
 
 
 def media_job(job_id):
@@ -266,10 +307,7 @@ def media_job(job_id):
     for path in downloads.glob(job_id + ".*"):
         if path.suffix not in extensions or not path.is_file():
             continue
-        try:
-            info = json.loads(path.with_suffix(".json").read_text())
-        except (ValueError, OSError):
-            info = {}
+        info = media_info(path.with_suffix(".json"))
         label = "Archivo " + job_id[:8]
         return dict(state="done", path=path, mime=mimetypes.guess_type(path)[0],
                     folder=str(downloads), name=info.get("name", label + path.suffix),
@@ -280,8 +318,14 @@ def media_job(job_id):
 @app.get("/api/recent")
 def recent():
     paths = (path for path in downloads.glob("*") if path.suffix in extensions)
-    latest = sorted(paths, key=lambda path: path.stat().st_mtime, reverse=True)[:12]
-    return jsonify([path.stem for path in latest if media_job(path.stem)])
+    latest = sorted(paths, key=lambda path: path.stat().st_mtime, reverse=True)
+    unique = {}
+    for path in latest:
+        if media_job(path.stem):
+            unique.setdefault(fingerprint(path), path.stem)
+        if len(unique) == 12:
+            break
+    return jsonify(list(unique.values()))
 
 
 def split_media(source, count, cut_id):
@@ -306,7 +350,8 @@ def split_media(source, count, cut_id):
         encoder = software
         if video and sys.platform == "darwin":
             encoder = ["-c:v", "h264_videotoolbox", "-allow_sw", "0", "-q:v", "60"]
-        folder = downloads / ("Partes-" + cut_id[:12])
+        folder = cut_folder(cut_id)
+        folder.parent.mkdir(parents=True, exist_ok=True)
         parts = []
         with TemporaryDirectory(prefix=".cortes-", dir=downloads) as temporary:
             staging = Path(temporary) / "parts"
@@ -329,8 +374,10 @@ def split_media(source, count, cut_id):
                     subprocess.run(command + encoder + [str(output)], check=True, capture_output=True, timeout=600)
                 parts.append(dict(number=number, start=start, end=end, mime=mime, filename=filename))
                 cut["completed"] = number
+            result = dict(cut, state="done", parts=parts, folder=str(folder))
+            (staging / ".corte.json").write_text(json.dumps(result))
             staging.rename(folder)
-        cut.update(state="done", parts=parts, folder=str(folder))
+        cut.update(result)
     except (ValueError, KeyError, OSError, subprocess.SubprocessError) as error:
         message = str(error) if type(error) is ValueError else "FFmpeg no pudo dividir el archivo."
         cut.update(state="error", error=message)
@@ -347,27 +394,83 @@ def create_cut(job_id):
     count = data.get("count") if isinstance(data, dict) else None
     if type(count) is not int or not 2 <= count <= 24:
         return jsonify(error="Elige entre 2 y 24 partes."), 400
-    cut_id = uuid4().hex
-    cuts[cut_id] = dict(state="working", completed=0, count=count)
-    worker.submit(split_media, job, count, cut_id)
+    cut_id = f"{fingerprint(job['path'])}-{count:02d}"
+    with registry_lock:
+        existing = get_cut(cut_id)
+        if existing and existing["state"] != "error":
+            return jsonify(id=cut_id), 202
+        cuts[cut_id] = dict(state="working", completed=0, count=count)
+        worker.submit(split_media, job, count, cut_id)
     return jsonify(id=cut_id), 202
+
+
+def cut_folder(cut_id):
+    fingerprint_value, count = cut_id.split("-")
+    return downloads / "Cortes" / fingerprint_value / (count + " partes")
+
+
+def get_cut(cut_id):
+    if not re.fullmatch(r"[a-f0-9]{64}-(0[2-9]|1[0-9]|2[0-4])", cut_id):
+        return None
+    return cuts.get(cut_id) or media_info(cut_folder(cut_id) / ".corte.json")
 
 
 @app.get("/api/cuts/<cut_id>")
 def cut_status(cut_id):
-    if cut_id not in cuts:
+    cut = get_cut(cut_id)
+    if not cut:
         abort(404)
-    return jsonify(cuts[cut_id].copy())
+    return jsonify(cut.copy())
 
 
 @app.get("/cuts/<cut_id>/<int:number>")
 def cut_media(cut_id, number):
-    cut = cuts.get(cut_id, {})
+    cut = get_cut(cut_id) or {}
     if cut.get("state") != "done" or not 1 <= number <= len(cut["parts"]):
         abort(404)
     part = cut["parts"][number - 1]
-    return send_file(Path(cut["folder"]) / part["filename"], mimetype=part["mime"],
+    return send_file(cut_folder(cut_id) / part["filename"], mimetype=part["mime"],
                      conditional=True, as_attachment="download" in request.args)
+
+
+@app.post("/api/cuts/<cut_id>/suno")
+def prepare_suno(cut_id):
+    if request.headers.get("Origin") not in (None, request.host_url.rstrip("/")):
+        abort(403)
+    cut = get_cut(cut_id)
+    if not cut or cut.get("state") != "done":
+        abort(404)
+    folder = cut_folder(cut_id)
+    batch = folder / "Suno"
+    try:
+        with suno_lock:
+            if not batch.is_dir():
+                with TemporaryDirectory(prefix=".suno-", dir=folder) as temporary:
+                    staging = Path(temporary) / "Suno"
+                    staging.mkdir()
+                    for part in cut["parts"]:
+                        source = folder / part["filename"]
+                        output = staging / (source.stem + ".mp3")
+                        if source.suffix == ".mp3":
+                            os.link(source, output)
+                        else:
+                            subprocess.run(
+                                ["ffmpeg", "-nostdin", "-v", "error", "-i", str(source), "-map", "0:a:0",
+                                 "-c:a", "libmp3lame", "-q:a", "2", str(output)],
+                                check=True, capture_output=True, timeout=120,
+                            )
+                    staging.rename(batch)
+    except (OSError, subprocess.SubprocessError):
+        return jsonify(error="No se pudo preparar el lote. Comprueba que el archivo tenga audio y que FFmpeg funcione."), 422
+    safari = False
+    if sys.platform == "darwin":
+        subprocess.run(["open", str(batch)], check=False, timeout=10)
+        script = Path(__file__).with_name("safari_suno.applescript")
+        try:
+            safari = subprocess.run(["osascript", str(script)], capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return jsonify(folder=str(batch), count=len(cut["parts"]), safari=safari)
 
 
 @app.get("/media/<job_id>")
